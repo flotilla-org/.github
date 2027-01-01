@@ -37,7 +37,7 @@ jobs:
       cancel-in-progress: true
     permissions:
       contents: read
-      pull-requests: read
+      pull-requests: write # the review: blocking label
       issues: read
       id-token: write
     steps:
@@ -108,10 +108,12 @@ jobs:
                 issues. Open it with the lines the PR adds and removes and the number of
                 blocking findings.
               * Include this marker in that comment: <!-- flotilla-review:${{ github.event.pull_request.head.sha }} -->
-              * End the comment with this line, and nothing after it:
+              * End the comment with these two lines, and nothing after them:
+                <!-- review-blocking: B -->
                 <!-- review-findings: N -->
-                where N is the number of findings in this comment the implementer still has to
-                act on (0 when there are none).
+                where B is the number of blocking findings in this comment, and N the number of
+                findings, blocking or not, the implementer still has to act on (0 when there are
+                none).
               * Use `gh pr comment` with a quoted heredoc on stdin (`--body-file -`); do not create a temporary file or wrap the command in another shell.
           claude_args: >-
             --model ${{ inputs.model }}
@@ -147,7 +149,7 @@ jobs:
             }
             core.info(JSON.stringify({permission_denials: total, categories: counts}, null, 2));
 
-      - name: Require a posted review for this commit
+      - name: Require a posted review for this commit, and label the PR if it blocks
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
         env:
           REVIEW_EXECUTION_FILE: ${{ steps.claude-review.outputs.execution_file }}
@@ -173,6 +175,22 @@ jobs:
               issue_number: context.issue.number,
               per_page: 100,
             });
-            if (!comments.some(comment => comment.user?.type === "Bot" && comment.body?.includes(marker))) {
+            const review = comments.findLast(comment => comment.user?.type === "Bot" && comment.body?.includes(marker));
+            if (!review) {
               core.setFailed("The review action finished without posting a review for this commit. Check its tool-permission denials and output.");
+              return;
+            }
+            // The label stays on through new commits until a review of one finds nothing blocking.
+            const blocking = review.body.match(/<!-- review-blocking: (\d+) -->/);
+            if (!blocking) {
+              core.setFailed("The review does not say how many of its findings are blocking, so the PR's label is as it was.");
+              return;
+            }
+            const label = "review: blocking";
+            const pull = {...context.repo, issue_number: context.issue.number};
+            if (Number(blocking[1]) > 0) {
+              await github.rest.issues.addLabels({...pull, labels: [label]});
+            } else {
+              const on = await github.paginate(github.rest.issues.listLabelsOnIssue, {...pull, per_page: 100});
+              if (on.some(({name}) => name === label)) await github.rest.issues.removeLabel({...pull, name: label});
             }
